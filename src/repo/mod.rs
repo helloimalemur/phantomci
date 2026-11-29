@@ -482,12 +482,14 @@ impl Repo {
             }
         }
 
-        // Now fetch normally
+        // Depth 1 on every fetch: after a force-push the new tip shares no history with the
+        // old one, and a fetch without --depth would download all of it into the shallow clone.
         let out = network_git_output(
             Command::new("git")
                 .arg("-C")
                 .arg(&self.work_dir)
                 .arg("fetch")
+                .arg("--depth=1")
                 .arg("--all")
                 .arg("--prune"),
         )?;
@@ -525,43 +527,24 @@ impl Repo {
             );
         }
 
-        // Try a fast-forward pull; if it fails, hard reset to remote
-        let pull_output = network_git_output(
-            Command::new("git")
-                .arg("-C")
-                .arg(&self.work_dir)
-                .arg("pull")
-                .arg("--ff-only")
-                .arg("origin")
-                .arg(branch),
-        )?;
-        if !pull_output.status.success() {
-            eprintln!(
-                "git pull --ff-only failed for {}/{} (will try hard reset)\nstderr: {}\nstdout: {}",
-                self.path,
+        // Move to the tip that fetch_pull just fetched. A `git pull` would fetch again without
+        // --depth, and after a force-push that downloads the whole new history.
+        let reset_output = Command::new("git")
+            .arg("-C")
+            .arg(&self.work_dir)
+            .arg("reset")
+            .arg("--hard")
+            .arg(format!("origin/{}", branch))
+            .output()?;
+        if !reset_output.status.success() {
+            let code = reset_output.status.code().unwrap_or(-1);
+            anyhow::bail!(
+                "git reset --hard origin/{} failed (exit code {})\nstderr: {}\nstdout: {}",
                 branch,
-                String::from_utf8_lossy(&pull_output.stderr),
-                String::from_utf8_lossy(&pull_output.stdout)
+                code,
+                String::from_utf8_lossy(&reset_output.stderr),
+                String::from_utf8_lossy(&reset_output.stdout)
             );
-
-            // Fallback: hard reset to the remote branch tip
-            let reset_output = Command::new("git")
-                .arg("-C")
-                .arg(&self.work_dir)
-                .arg("reset")
-                .arg("--hard")
-                .arg(format!("origin/{}", branch))
-                .output()?;
-            if !reset_output.status.success() {
-                let code = reset_output.status.code().unwrap_or(-1);
-                anyhow::bail!(
-                    "git reset --hard origin/{} failed (exit code {})\nstderr: {}\nstdout: {}",
-                    branch,
-                    code,
-                    String::from_utf8_lossy(&reset_output.stderr),
-                    String::from_utf8_lossy(&reset_output.stdout)
-                );
-            }
         }
 
         println!("Updated working copy for {} on branch {}", self.path, branch);
@@ -603,11 +586,17 @@ impl Repo {
         if let Err(e) = std::fs::create_dir_all(&parent) {
             eprintln!("Failed to create directory {}: {}", parent.display(), e);
         }
+        // Work copies are shallow: workflows build the checked-out tree and read HEAD, never
+        // history. Full history made a fresh clone of a large repo take 12.5 minutes.
+        // --no-single-branch is required because --depth alone implies --single-branch, which
+        // would fetch only the remote's default branch and break target_branch and its fallback.
         match network_git_output(
             Command::new("git")
                 .arg("-C")
                 .arg(&parent)
                 .arg("clone")
+                .arg("--depth=1")
+                .arg("--no-single-branch")
                 .arg(&self.path)
                 .arg(&self.work_dir), // explicitly clone into target dir
         ) {
@@ -1091,6 +1080,230 @@ mod tests {
         };
         let res = repo.resolve_effective_branch_with("", &git);
         assert_eq!(res.as_deref(), Some("main"));
+        assert_eq!(repo.target_branch, "main");
+    }
+}
+
+#[cfg(test)]
+mod clone_tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Scratch directory under the system temp dir, removed on drop.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Scratch {
+            static COUNTER: AtomicUsize = AtomicUsize::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+            let dir =
+                env::temp_dir().join(format!("phantom_ci-{}-{}-{}", std::process::id(), n, name));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Scratch(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=test", "-c", "user.email=test@example.com"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// A bare remote whose HEAD is `main`, and a non-bare clone used to author commits.
+    struct Upstream {
+        bare: PathBuf,
+        work: PathBuf,
+    }
+
+    impl Upstream {
+        fn new(scratch: &Scratch) -> Upstream {
+            let bare = scratch.0.join("remote.git");
+            let work = scratch.0.join("upstream-work");
+            git(
+                &scratch.0,
+                &[
+                    "init",
+                    "-q",
+                    "--bare",
+                    "--initial-branch=main",
+                    bare.to_str().unwrap(),
+                ],
+            );
+            git(
+                &scratch.0,
+                &[
+                    "init",
+                    "-q",
+                    "--initial-branch=main",
+                    work.to_str().unwrap(),
+                ],
+            );
+            git(&work, &["remote", "add", "origin", bare.to_str().unwrap()]);
+            Upstream { bare, work }
+        }
+
+        fn url(&self) -> String {
+            format!("file://{}", self.bare.display())
+        }
+
+        /// Commits `content` to `file` on the working clone's current branch and returns the sha.
+        fn commit(&self, file: &str, content: &str) -> String {
+            fs::write(self.work.join(file), content).unwrap();
+            git(&self.work, &["add", "-A"]);
+            git(&self.work, &["commit", "-q", "-m", file]);
+            git(&self.work, &["rev-parse", "HEAD"])
+        }
+    }
+
+    fn repo_for(upstream: &Upstream, work_dir: &Path, target: &str) -> Repo {
+        Repo {
+            name: "test".to_string(),
+            path: upstream.url(),
+            work_dir: work_dir.display().to_string(),
+            target_branch: target.to_string(),
+            last_sha: None,
+            triggered_branches: vec![],
+            ssh_key_path: None,
+            branch_exclusions: None,
+        }
+    }
+
+    #[test]
+    fn clone_keeps_only_the_tip_and_picks_up_new_commits() {
+        let s = Scratch::new("tip");
+        let up = Upstream::new(&s);
+        up.commit("a.txt", "a");
+        up.commit("b.txt", "b");
+        let tip = up.commit("c.txt", "c");
+        git(&up.work, &["push", "-q", "origin", "main"]);
+
+        let work = s.0.join("work");
+        let mut repo = repo_for(&up, &work, "main");
+        repo.clone_repo();
+        assert_eq!(
+            git(&work, &["rev-parse", "--is-shallow-repository"]),
+            "true"
+        );
+        assert_eq!(git(&work, &["rev-list", "--count", "HEAD"]), "1");
+        assert_eq!(repo.git_latest_sha("main").as_deref(), Some(tip.as_str()));
+
+        let next = up.commit("d.txt", "d");
+        git(&up.work, &["push", "-q", "origin", "main"]);
+        assert_eq!(repo.git_latest_sha("main").as_deref(), Some(next.as_str()));
+        repo.pull_branch("main").unwrap();
+        assert_eq!(git(&work, &["rev-parse", "HEAD"]), next);
+        assert_eq!(git(&work, &["rev-list", "--count", "HEAD"]), "1");
+    }
+
+    #[test]
+    fn force_push_is_fetched_without_the_new_history() {
+        let s = Scratch::new("force");
+        let up = Upstream::new(&s);
+        up.commit("a.txt", "a");
+        up.commit("b.txt", "b");
+        git(&up.work, &["push", "-q", "origin", "main"]);
+
+        let work = s.0.join("work");
+        let mut repo = repo_for(&up, &work, "main");
+        repo.clone_repo();
+
+        // Rewrite main as an unrelated three-commit history and force-push it.
+        git(&up.work, &["checkout", "-q", "--orphan", "rewritten"]);
+        up.commit("x1.txt", "1");
+        up.commit("x2.txt", "2");
+        let new_tip = up.commit("x3.txt", "3");
+        git(&up.work, &["push", "-q", "-f", "origin", "rewritten:main"]);
+
+        assert_eq!(
+            repo.git_latest_sha("main").as_deref(),
+            Some(new_tip.as_str())
+        );
+        repo.pull_branch("main").unwrap();
+        assert_eq!(git(&work, &["rev-parse", "HEAD"]), new_tip);
+        assert_eq!(git(&work, &["rev-list", "--count", "origin/main"]), "1");
+        assert_eq!(git(&work, &["status", "--porcelain"]), "");
+    }
+
+    #[test]
+    fn existing_full_clone_still_updates() {
+        let s = Scratch::new("full");
+        let up = Upstream::new(&s);
+        up.commit("a.txt", "a");
+        up.commit("b.txt", "b");
+        git(&up.work, &["push", "-q", "origin", "main"]);
+
+        // A work copy as cloned before the shallow change.
+        let work = s.0.join("work");
+        let url = up.url();
+        git(&s.0, &["clone", "-q", url.as_str(), work.to_str().unwrap()]);
+        assert_eq!(git(&work, &["rev-list", "--count", "HEAD"]), "2");
+
+        let mut repo = repo_for(&up, &work, "main");
+        let next = up.commit("c.txt", "c");
+        git(&up.work, &["push", "-q", "origin", "main"]);
+        assert_eq!(repo.git_latest_sha("main").as_deref(), Some(next.as_str()));
+        repo.pull_branch("main").unwrap();
+        assert_eq!(git(&work, &["rev-parse", "HEAD"]), next);
+    }
+
+    #[test]
+    fn empty_target_branch_clones_every_branch_shallowly() {
+        let s = Scratch::new("any");
+        let up = Upstream::new(&s);
+        up.commit("a.txt", "a");
+        up.commit("b.txt", "b");
+        git(&up.work, &["push", "-q", "origin", "main"]);
+        git(&up.work, &["checkout", "-q", "-b", "feature"]);
+        up.commit("f1.txt", "f1");
+        let feature = up.commit("f2.txt", "f2");
+        git(&up.work, &["push", "-q", "origin", "feature"]);
+        git(&up.work, &["checkout", "-q", "main"]);
+
+        let work = s.0.join("work");
+        let mut repo = repo_for(&up, &work, "");
+        repo.clone_repo();
+        let mut branches = SystemGitClient {}.remote_branches(&work.display().to_string());
+        branches.sort();
+        assert_eq!(branches, vec!["feature".to_string(), "main".to_string()]);
+        assert_eq!(git(&work, &["rev-list", "--count", "origin/feature"]), "1");
+        assert_eq!(
+            repo.git_latest_sha("feature").as_deref(),
+            Some(feature.as_str())
+        );
+    }
+
+    #[test]
+    fn missing_target_branch_falls_back_to_remote_default() {
+        let s = Scratch::new("fallback");
+        let up = Upstream::new(&s);
+        up.commit("a.txt", "a");
+        let tip = up.commit("b.txt", "b");
+        git(&up.work, &["push", "-q", "origin", "main"]);
+
+        let work = s.0.join("work");
+        let mut repo = repo_for(&up, &work, "deploy");
+        repo.clone_repo();
+        assert_eq!(repo.git_latest_sha("deploy").as_deref(), Some(tip.as_str()));
         assert_eq!(repo.target_branch, "main");
     }
 }
