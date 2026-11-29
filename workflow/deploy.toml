@@ -1,6 +1,8 @@
+# Runs on a new commit on `deploy`: build the runner image, test it, push :latest and :<git-sha>.
+# Rollout is left to the operator: restarting the runner interrupts every repo's builds.
 [0]
 run = "bash -lc ./scripts/build_docker_images.sh"
 [1]
-run = "bash -lc ./scripts/push_docker_images.sh"
+run = "bash -lc ./scripts/test_docker_image.sh"
 [2]
-run = "bash -lc scripts/restart-deployments.sh"
+run = "bash -lc ./scripts/push_docker_images.sh"

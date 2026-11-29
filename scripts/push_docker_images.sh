@@ -16,12 +16,17 @@ fi
 IMAGE="${PHANTOMCI_IMAGE:-phantomci:latest}"
 REGISTRY_HOST="${PHANTOMCI_REGISTRY_HOST:-${VULTR_REGISTRY_HOST:-}}"
 
+# Without an explicit PHANTOMCI_PUSH_IMAGE, push to the registry as both :latest and the immutable
+# :<git-sha> (for audit and rollback).
 if [[ -n "${PHANTOMCI_PUSH_IMAGE:-}" ]]; then
-  PUSH_IMAGE="$PHANTOMCI_PUSH_IMAGE"
-elif [[ -n "$REGISTRY_HOST" ]]; then
-  PUSH_IMAGE="${REGISTRY_HOST%/}/$IMAGE"
+  PUSH_IMAGES=("$PHANTOMCI_PUSH_IMAGE")
 else
-  PUSH_IMAGE="$IMAGE"
+  REPOSITORY="${REGISTRY_HOST:+${REGISTRY_HOST%/}/}${IMAGE%:*}"
+  PUSH_IMAGES=("$REPOSITORY:latest")
+  SHA="$(git rev-parse --short=12 HEAD 2>/dev/null || true)"
+  if [[ -n "$SHA" ]]; then
+    PUSH_IMAGES+=("$REPOSITORY:$SHA")
+  fi
 fi
 
 REGISTRY_USER="${PHANTOMCI_REGISTRY_USER:-${VULTR_REGISTRY_USER:-}}"
@@ -38,8 +43,9 @@ if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
   exit 1
 fi
 
-if [[ "$PUSH_IMAGE" != "$IMAGE" ]]; then
-  docker tag "$IMAGE" "$PUSH_IMAGE"
-fi
-
-docker push "$PUSH_IMAGE"
+for PUSH_IMAGE in "${PUSH_IMAGES[@]}"; do
+  if [[ "$PUSH_IMAGE" != "$IMAGE" ]]; then
+    docker tag "$IMAGE" "$PUSH_IMAGE"
+  fi
+  docker push "$PUSH_IMAGE"
+done
